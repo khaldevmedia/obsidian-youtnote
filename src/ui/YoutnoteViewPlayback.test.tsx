@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { PlaybackPositionMemory } from '../playback';
+import { showYoutnoteNotice } from '../notices';
 import type { Note, PluginSettings, Video, VideoId, VideoSelectionRequest, VideoSelectionSource } from '../types';
 
 interface EffectSlot {
@@ -124,6 +125,7 @@ class FakeAdapter {
     duration = 0;
     playerState = 2;
     listeners = new Set<(t: number) => void>();
+    endedListeners = new Set<() => void>();
     pendingLoads: { videoId: string; resolve: () => void; reject: (e: unknown) => void }[] = [];
     private onReady: () => void;
     private onError: ((code: number) => void) | undefined;
@@ -154,10 +156,18 @@ class FakeAdapter {
     }
 
     isReady() { return this.ready && !this.destroyed; }
-    destroy() { this.destroyed = true; this.listeners.clear(); }
+    destroy() { this.destroyed = true; this.listeners.clear(); this.endedListeners.clear(); }
     subscribeToTimeUpdates(listener: (t: number) => void) {
         this.listeners.add(listener);
         return () => { this.listeners.delete(listener); };
+    }
+    subscribeToVideoEnded(listener: () => void) {
+        this.endedListeners.add(listener);
+        return () => { this.endedListeners.delete(listener); };
+    }
+    emitEnded() {
+        this.playerState = 0;
+        this.endedListeners.forEach(listener => listener());
     }
 
     simulateReady() {
@@ -213,6 +223,7 @@ function makeSettings(overrides: Partial<PluginSettings> = {}): PluginSettings {
         autoplayOnNoteSelect: false,
         autoplayOnVideoSelect: false,
         autoplayOnCaptionSelect: false,
+        autoplayNextVideo: false,
         singleExpandMode: true,
         persistExpandedState: false,
         newLineTrigger: 'shift+enter',
@@ -1204,6 +1215,240 @@ describe('video additions select automatically, never manually', () => {
         const selectCall = spy.mock.calls[spy.mock.calls.length - 1];
         expect(selectCall).toEqual([VID_A]);
         expect(adapter.play).not.toHaveBeenCalled();
+        mounted.unmount();
+    });
+});
+
+const mockShowYoutnoteNotice = vi.mocked(showYoutnoteNotice);
+
+describe('autoplay next video', () => {
+    const NEXT_ON = () => makeSettings({ autoplayNextVideo: true });
+    const THREE_VIDEOS = () => [makeVideo(VID_A, YT_A), makeVideo(VID_B, YT_B), makeVideo(VID_C, YT_C)];
+
+    beforeEach(() => {
+        mockShowYoutnoteNotice.mockClear();
+    });
+
+    it('selects the immediate next item in current list order once, then plays it after load', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        expect(adapter.play).not.toHaveBeenCalled();
+        const reordered = [makeVideo(VID_A, YT_A), makeVideo(VID_C, YT_C), makeVideo(VID_B, YT_B)];
+        mounted.rerender({ videos: reordered });
+        await tick();
+        adapter.emitEnded();
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith(VID_C, 'video-ended');
+        applySelection(mounted, VID_C, 'video-ended');
+        await tick();
+        // An end delivered mid-switch does nothing: the view is not yet
+        // subscribed for the next video.
+        adapter.emitEnded();
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(adapter.loadVideo).toHaveBeenCalledWith(YT_C);
+        expect(adapter.play).not.toHaveBeenCalled();
+        adapter.resolveLoad(YT_C);
+        await tick();
+        expect(adapter.play).toHaveBeenCalledTimes(1);
+        mounted.unmount();
+    });
+
+    it('does not advance on end when the setting is off, even with manual autoplay on', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(
+            makeSettings({ autoplayOnVideoSelect: true, autoplayNextVideo: false }),
+        );
+        adapter.emitEnded();
+        await tick();
+        expect(mounted.props.setActiveVideoId).not.toHaveBeenCalled();
+        mounted.unmount();
+    });
+
+    it('does not advance in a one-video file', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), [makeVideo(VID_A, YT_A)]);
+        adapter.emitEnded();
+        await tick();
+        expect(mounted.props.setActiveVideoId).not.toHaveBeenCalled();
+        mounted.unmount();
+    });
+
+    it('stops at the last item instead of wrapping', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        applySelection(mounted, VID_C, 'manual');
+        await tick();
+        adapter.resolveLoad(YT_C);
+        await tick();
+        adapter.emitEnded();
+        await tick();
+        expect(mounted.props.setActiveVideoId).not.toHaveBeenCalled();
+        mounted.unmount();
+    });
+
+    it('leaves an embedding-blocked next item selected and does not advance past it', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy).toHaveBeenCalledWith(VID_B, 'video-ended');
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        adapter.rejectLoad(YT_B, new Error('150'));
+        await tick();
+        expect(MockAlertModal.opens).toBe(1);
+        expect(adapter.play).not.toHaveBeenCalled();
+        expect(mounted.props.onUpdateVideos).not.toHaveBeenCalled();
+        adapter.emitEnded();
+        await tick();
+        expect(spy).toHaveBeenCalledTimes(1);
+        mounted.unmount();
+    });
+
+    it('a generic failure on the next item surfaces an error notice and stops', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        adapter.emitEnded();
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        adapter.rejectLoad(YT_B, new Error('5'));
+        await tick();
+        expect(MockAlertModal.opens).toBe(0);
+        expect(mockShowYoutnoteNotice).toHaveBeenCalledTimes(1);
+        expect(mockShowYoutnoteNotice.mock.calls[0]?.[1]).toEqual({ severity: 'error' });
+        expect(mounted.props.setActiveVideoId).toHaveBeenCalledTimes(1);
+        expect(adapter.play).not.toHaveBeenCalled();
+        warn.mockRestore();
+        mounted.unmount();
+    });
+
+    it('a late player error on the reused adapter stops the armed advance', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        adapter.emitEnded();
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        adapter.resolveLoad(YT_B);
+        await tick();
+        expect(adapter.play).toHaveBeenCalledTimes(1);
+        adapter.simulateError(150);
+        await tick();
+        expect(MockAlertModal.opens).toBe(1);
+        adapter.emitEnded();
+        await tick();
+        expect(mounted.props.setActiveVideoId).toHaveBeenCalledTimes(1);
+        mounted.unmount();
+    });
+
+    it('an end delivered while switching away does not select from the stale position', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), THREE_VIDEOS());
+        applySelection(mounted, VID_B, 'manual');
+        await tick();
+        adapter.emitEnded();
+        await tick();
+        expect(mounted.props.setActiveVideoId).not.toHaveBeenCalled();
+        adapter.resolveLoad(YT_B);
+        await tick();
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith(VID_C, 'video-ended');
+        mounted.unmount();
+    });
+
+    it('disabling then re-enabling while the next item loads cancels its autoplay', async () => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON());
+        adapter.emitEnded();
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        mounted.rerender({ settings: { ...mounted.props.settings, autoplayNextVideo: false } });
+        mounted.rerender({ settings: { ...mounted.props.settings, autoplayNextVideo: true } });
+        await tick();
+        adapter.resolveLoad(YT_B);
+        await tick();
+        expect(adapter.play).not.toHaveBeenCalled();
+        mounted.unmount();
+    });
+
+    it.each([
+        { watched: 300, endedCurrent: false, expectSeek: 300 },
+        { watched: 590, endedCurrent: true, expectSeek: null },
+    ])('advancing resumes a partial position or restarts a finished target (watched=$watched)', async ({ watched, endedCurrent, expectSeek }) => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON());
+        adapter.duration = 600;
+        applySelection(mounted, VID_B, 'manual');
+        await tick();
+        adapter.resolveLoad(YT_B);
+        await tick();
+        adapter.emitTime(watched);
+        if (endedCurrent) adapter.emitEnded();
+        applySelection(mounted, VID_A, 'manual');
+        await tick();
+        adapter.resolveLoad(YT_A);
+        await tick();
+        adapter.seekAndPause.mockClear();
+        adapter.play.mockClear();
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy).toHaveBeenCalledWith(VID_B, 'video-ended');
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        adapter.resolveLoad(YT_B);
+        await tick();
+        if (expectSeek === null) {
+            expect(adapter.seekAndPause).not.toHaveBeenCalled();
+        } else {
+            expect(adapter.seekAndPause).toHaveBeenCalledWith(expectSeek, expect.any(Function));
+        }
+        expect(adapter.play).toHaveBeenCalledTimes(1);
+        mounted.unmount();
+    });
+
+    it.each(['video-ended', 'manual'] as const)('a view timeout during the %s load cancels only the advance autoplay', async (source) => {
+        const { mounted, adapter } = await mountWithAdapterLoaded(
+            makeSettings({ autoplayOnVideoSelect: true, autoplayNextVideo: true }),
+            THREE_VIDEOS(),
+        );
+        if (source === 'video-ended') {
+            adapter.emitEnded();
+            applySelection(mounted, VID_B, 'video-ended');
+        } else {
+            selectFromList(mounted, VID_B);
+        }
+        await tick();
+        const timerCalls = (window.setTimeout as unknown as ReturnType<typeof vi.fn>).mock.calls;
+        let timeoutCb: (() => void) | undefined;
+        for (let i = timerCalls.length - 1; i >= 0; i--) {
+            if (timerCalls[i]?.[1] === 10000) {
+                timeoutCb = timerCalls[i]?.[0] as () => void;
+                break;
+            }
+        }
+        expect(timeoutCb).toBeDefined();
+        timeoutCb!();
+        expect(MockAlertModal.opens).toBe(1);
+        adapter.resolveLoad(YT_B);
+        await tick();
+        expect(adapter.play).toHaveBeenCalledTimes(source === 'video-ended' ? 0 : 1);
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy.mock.calls[spy.mock.calls.length - 1]).toEqual([VID_C, 'video-ended']);
+        mounted.unmount();
+    });
+
+    it('a next item with an invalid URL surfaces an error notice and is not skipped', async () => {
+        const badB: Video = { id: VID_B, url: 'https://example.com/', durationSec: 600 };
+        const { mounted, adapter } = await mountWithAdapterLoaded(NEXT_ON(), [
+            makeVideo(VID_A, YT_A), badB, makeVideo(VID_C, YT_C),
+        ]);
+        adapter.emitEnded();
+        const spy = mounted.props.setActiveVideoId as ReturnType<typeof vi.fn>;
+        expect(spy).toHaveBeenCalledWith(VID_B, 'video-ended');
+        applySelection(mounted, VID_B, 'video-ended');
+        await tick();
+        expect(mockShowYoutnoteNotice).toHaveBeenCalledTimes(1);
+        expect(mockShowYoutnoteNotice.mock.calls[0]?.[1]).toEqual({ severity: 'error' });
+        expect(adapter.loadVideo).toHaveBeenCalledTimes(1);
+        expect(adapter.play).not.toHaveBeenCalled();
+        adapter.emitEnded();
+        await tick();
+        expect(spy).toHaveBeenCalledTimes(1);
         mounted.unmount();
     });
 });

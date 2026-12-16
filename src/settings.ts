@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	autoplayOnNoteSelect: false,
 	autoplayOnVideoSelect: false,
 	autoplayOnCaptionSelect: false,
+	autoplayNextVideo: false,
 	singleExpandMode: true,
 	newLineTrigger: 'shift+enter',
 	persistExpandedState: false,
@@ -93,6 +94,7 @@ export function mergePluginSettings(raw: unknown): PluginSettings {
 		? source.autoplayOnCaptionSelect
 		: source.autoplayOnNoteSelect === true;
 	merged.autoplayOnVideoSelect = source.autoplayOnVideoSelect === true;
+	merged.autoplayNextVideo = source.autoplayNextVideo === true;
 	merged.rememberPlaybackPosition = source.rememberPlaybackPosition === true;
 	merged.followMobileFullscreen = source.followMobileFullscreen === true;
 	merged.ai = mergeAISettings(source.ai);
@@ -152,7 +154,7 @@ export async function refreshAIModelList(
 
 type ToggleKey = keyof Pick<
 	PluginSettings,
-	'pinOnPhone' | 'followMobileFullscreen' | 'autoplayOnNoteSelect' | 'autoplayOnVideoSelect' | 'autoplayOnCaptionSelect' | 'singleExpandMode' | 'persistExpandedState' | 'openExportedFile' | 'showNoteStats' | 'autoScrollTranscript' | 'switchToNotesAfterTranscriptNote' | 'rememberPlaybackPosition' | 'uriSchemeEnabled'
+	'pinOnPhone' | 'followMobileFullscreen' | 'autoplayOnNoteSelect' | 'autoplayOnVideoSelect' | 'autoplayOnCaptionSelect' | 'autoplayNextVideo' | 'singleExpandMode' | 'persistExpandedState' | 'openExportedFile' | 'showNoteStats' | 'autoScrollTranscript' | 'switchToNotesAfterTranscriptNote' | 'rememberPlaybackPosition' | 'uriSchemeEnabled'
 >;
 
 type Desc = string | (() => string | DocumentFragment);
@@ -226,6 +228,12 @@ const SETTING_DEFINITIONS: SettingGroupDef[] = [
 				name: 'Autoplay on caption select',
 				desc: 'Automatically play the video when clicking on a transcript caption timestamp.',
 				key: 'autoplayOnCaptionSelect',
+			},
+			{
+				kind: 'toggle',
+				name: 'Autoplay next video',
+				desc: 'Play the next video in the list when the current one ends.',
+				key: 'autoplayNextVideo',
 			},
 			{
 				kind: 'toggle',

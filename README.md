@@ -119,6 +119,7 @@ All options live under `Settings → Youtnote`; the autoplay toggles below sit i
 - **Pin video on phone**: Keep the iframe sticky while scrolling on mobile.
 - **Autoplay on note select**: Choose whether seeking to a note timestamp should immediately play.
 - **Autoplay on caption select**: Choose whether clicking a transcript caption timestamp should immediately play. This is independent of the note setting; both are off by default on new installs, and an existing saved note autoplay preference is used to initialize the caption toggle once.
+- **Autoplay next video**: Play the next video in the list when the current one ends. Off by default. It follows the current list order, stops at the last video or when the next video cannot play, and if autoplay is blocked the video stays selected so you can click Play yourself.
 - **Single expand mode**: Only one note stays expanded at a time.
 - **Persist expanded state**: Remember which notes were expanded when coming back to the video.
 - **New line trigger**: Decide whether `Enter` or `Shift+Enter` inserts a newline vs. saves.

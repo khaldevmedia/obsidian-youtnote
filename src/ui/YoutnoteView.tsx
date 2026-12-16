@@ -68,6 +68,12 @@ function useTranscriptFloatingButton(icon: string) {
     return { setButtonRef, onPointerDown, onPointerCancel, onPointerLeave, acceptClick };
 }
 
+function useAutoplayPolicy(enabled: boolean) {
+    const policy = useRef({ enabled });
+    if (policy.current.enabled !== enabled) policy.current = { enabled };
+    return policy;
+}
+
 export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({ 
     app,
     view,
@@ -165,14 +171,11 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
     const loadedPlayerRef = useRef<{ adapter: YouTubeIframeAdapter; ytId: string } | null>(null);
     const latestSelectionRequestRef = useRef<VideoSelectionRequest | null>(null);
     latestSelectionRequestRef.current = videoSelectionRequest;
-    const autoplayEnabledRef = useRef(settings.autoplayOnVideoSelect);
-    const autoplayEpochRef = useRef(0);
-    if (autoplayEnabledRef.current !== settings.autoplayOnVideoSelect) {
-        autoplayEnabledRef.current = settings.autoplayOnVideoSelect;
-        if (!settings.autoplayOnVideoSelect) {
-            autoplayEpochRef.current++;
-        }
-    }
+    const autoplayOnSelectPolicy = useAutoplayPolicy(settings.autoplayOnVideoSelect);
+    const autoplayNextPolicy = useAutoplayPolicy(settings.autoplayNextVideo);
+    const latestActiveVideoRef = useRef(activeVideo);
+    latestActiveVideoRef.current = activeVideo;
+    const playerErrorHandlerRef = useRef<((error: unknown) => void) | null>(null);
 
     // State for new video input
     const [newVideoUrl, setNewVideoUrl] = useState('');
@@ -391,17 +394,37 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
 
     useEffect(() => {
         const requestId = ++videoLoadRequestRef.current;
-        const isLatestRequest = () => videoLoadRequestRef.current === requestId;
+        const currentActiveVideo = activeVideo;
+        const file = view.file;
+        const isLatestRequest = () =>
+            videoLoadRequestRef.current === requestId
+            && view.file === file
+            && latestActiveVideoRef.current?.id === currentActiveVideo?.id
+            && latestActiveVideoRef.current?.url === currentActiveVideo?.url;
         const memory = playbackMemoryRef.current;
         memory.stopTracking();
 
         const selectionRequest = latestSelectionRequestRef.current;
-        const autoplayRequest = (
-            selectionRequest !== null
-            && selectionRequest.source === 'manual'
+        const advanceSelection = selectionRequest !== null
+            && selectionRequest.source === 'video-ended'
+            && selectionRequest.id === activeVideoId;
+        const policy = advanceSelection ? autoplayNextPolicy : autoplayOnSelectPolicy;
+        const autoplayRequest = selectionRequest !== null
             && selectionRequest.id === activeVideoId
-            && autoplayEnabledRef.current
-        ) ? { request: selectionRequest, epoch: autoplayEpochRef.current } : null;
+            && (advanceSelection || selectionRequest.source === 'manual')
+            && policy.current.enabled
+            ? { request: selectionRequest, policy: policy.current } : null;
+        let advanceAutoplayTimedOut = false;
+        const isAutoplayRequested = () => autoplayRequest !== null
+            && latestSelectionRequestRef.current === autoplayRequest.request
+            && policy.current === autoplayRequest.policy
+            && !advanceAutoplayTimedOut;
+        let unsubscribeEnded: (() => void) | undefined;
+        let loadFailed = false;
+        let advanceRequested = false;
+        const reportAdvanceFailure = () => {
+            if (advanceSelection) showYoutnoteNotice('Could not play the next video. Select another video to continue.', { severity: 'error' });
+        };
 
         const clearPlayerTimeout = () => {
             if (playerTimeoutRef.current) {
@@ -414,6 +437,7 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
             clearPlayerTimeout();
             playerTimeoutRef.current = window.setTimeout(() => {
                 if (!isLatestRequest()) return;
+                if (advanceSelection) advanceAutoplayTimedOut = true;
                 new AlertModal(app, TIMEOUT_TITLE, TIMEOUT_MESSAGE).open();
                 setIsPlayerReady(true);
                 playerTimeoutRef.current = null;
@@ -422,40 +446,50 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
 
         const cleanupPlayerEffect = () => {
             videoLoadRequestRef.current++;
+            unsubscribeEnded?.();
+            playerErrorHandlerRef.current = null;
             clearPlayerTimeout();
             memory.stopTracking();
             loadedPlayerRef.current = null;
         };
 
         const restoreAndTrack = async (adapter: YouTubeIframeAdapter, targetYtId: string) => {
-            if (!isLatestRequest()) return;
+            if (loadFailed || !isLatestRequest()) return;
             loadedPlayerRef.current = { adapter, ytId: targetYtId };
             const session = memory.version;
             let saved = memory.isEnabled() ? memory.get(targetYtId) : undefined;
             if (saved !== undefined && saved > 0) {
                 const duration = await adapter.getDuration();
-                if (!isLatestRequest()) return;
+                if (loadFailed || !isLatestRequest()) return;
+                const targetDuration = duration > 0 ? duration : currentActiveVideo?.durationSec ?? 0;
+                if (advanceSelection && isAutoplayRequested() && targetDuration > 0 && saved >= targetDuration) saved = 0;
                 if (duration > 0) saved = Math.min(saved, duration);
                 if (saved > 0) {
                     await adapter.seekAndPause(saved, () =>
-                        isLatestRequest() && memory.isEnabled() && memory.version === session);
+                        !loadFailed && isLatestRequest() && memory.isEnabled() && memory.version === session);
                 }
             }
-            if (!isLatestRequest()) return;
+            if (loadFailed || !isLatestRequest()) return;
             memory.startTracking(adapter, targetYtId);
-            const shouldAutoplay = autoplayRequest !== null
-                && latestSelectionRequestRef.current === autoplayRequest.request
-                && autoplayEnabledRef.current
-                && autoplayEpochRef.current === autoplayRequest.epoch
-                && playerAdapterRef.current === adapter
-                && adapter.isReady();
-            if (shouldAutoplay) {
+            unsubscribeEnded = adapter.subscribeToVideoEnded(() => {
+                if (advanceRequested
+                    || loadFailed
+                    || !isLatestRequest()
+                    || playerAdapterRef.current !== adapter
+                    || !autoplayNextPolicy.current.enabled) return;
+                const latestVideos = view.videos;
+                const index = latestVideos.findIndex(v => v.id === activeVideoId && v.url === activeVideoUrl);
+                const next = index >= 0 ? latestVideos[index + 1] : undefined;
+                if (!next) return;
+                advanceRequested = true;
+                setActiveVideoId(next.id, 'video-ended');
+            });
+            if (isAutoplayRequested() && playerAdapterRef.current === adapter && adapter.isReady()) {
                 await adapter.play();
             }
         };
 
         const currentIframe = iframeRef.current;
-        const currentActiveVideo = videosRef.current.find(v => v.id === activeVideoId);
 
         if (!currentActiveVideo || !currentIframe) {
             setIsPlayerReady(true);
@@ -476,6 +510,7 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
         const ytId = extractYouTubeId(currentActiveVideo.url);
         if (!ytId) {
             setIsPlayerReady(true);
+            reportAdvanceFailure();
             return cleanupPlayerEffect;
         }
 
@@ -502,43 +537,41 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
             }
         };
 
-        let embeddingErrorShown = false;
-        const showEmbeddingError = () => {
-            if (embeddingErrorShown || !isLatestRequest()) return;
-            embeddingErrorShown = true;
+        const handleLoadFailure = (err: unknown) => {
+            if (loadFailed || !isLatestRequest()) return;
+            loadFailed = true;
+            unsubscribeEnded?.();
             clearPlayerTimeout();
-            new AlertModal(app, EMBEDDING_BLOCKED_TITLE, EMBEDDING_BLOCKED_MESSAGE).open();
+            const code = err instanceof Error ? Number(err.message) : err;
+            if (code === 101 || code === 150) {
+                new AlertModal(app, EMBEDDING_BLOCKED_TITLE, EMBEDDING_BLOCKED_MESSAGE).open();
+            } else {
+                console.warn('[YoutnoteView] Failed to load video', err);
+                reportAdvanceFailure();
+            }
             setIsPlayerReady(true);
+        };
+        playerErrorHandlerRef.current = handleLoadFailure;
+
+        const loadPlayerVideo = async (adapter: YouTubeIframeAdapter) => {
+            try {
+                await adapter.loadVideo(ytId);
+                if (loadFailed || !isLatestRequest()) return;
+                clearPlayerTimeout();
+                await restoreAndTrack(adapter, ytId);
+                if (loadFailed || !isLatestRequest()) return;
+                await handleDurationUpdate(adapter, currentActiveVideo.id);
+                if (!loadFailed && isLatestRequest()) setIsPlayerReady(true);
+            } catch (err) {
+                handleLoadFailure(err);
+            }
         };
 
         if (existingAdapter && existingAdapter.isReady()) {
             console.debug('[YoutnoteView] Loading new video in existing player');
 
             startPlayerLoadTimeout();
-            existingAdapter.loadVideo(ytId).then(() => {
-                if (!isLatestRequest()) return;
-                clearPlayerTimeout();
-                return restoreAndTrack(existingAdapter, ytId);
-            }).then(() => {
-                if (!isLatestRequest()) return;
-                return handleDurationUpdate(existingAdapter, currentActiveVideo.id).then(() => {
-                    if (isLatestRequest()) {
-                        setIsPlayerReady(true);
-                    }
-                });
-            }).catch((err: unknown) => {
-                if (!isLatestRequest()) return;
-                const numericErrorCode = err instanceof Error
-                    ? Number(err.message)
-                    : (typeof err === 'number' ? err : -1);
-                if (numericErrorCode === 101 || numericErrorCode === 150) {
-                    showEmbeddingError();
-                    return;
-                }
-                console.warn('[YoutnoteView] Failed to load video in existing player', err);
-                clearPlayerTimeout();
-                setIsPlayerReady(true);
-            });
+            void loadPlayerVideo(existingAdapter);
         } else {
             if (existingAdapter) {
                 console.debug('[YoutnoteView] Existing adapter not ready, destroying before re-creating');
@@ -549,34 +582,9 @@ export const YoutubePluginView: React.FC<YoutubePluginViewProps> = ({
             setIsPlayerReady(false);
 
             const adapter = new YouTubeIframeAdapter(currentIframe, ytId, () => {
-                if (!isLatestRequest() || embeddingErrorShown) return;
-                adapter.loadVideo(ytId).then(() => {
-                    if (!isLatestRequest()) return;
-                    clearPlayerTimeout();
-                    return restoreAndTrack(adapter, ytId);
-                }).then(() => {
-                    if (!isLatestRequest()) return;
-                    return handleDurationUpdate(adapter, currentActiveVideo.id).then(() => {
-                        if (isLatestRequest()) {
-                            setIsPlayerReady(true);
-                        }
-                    });
-                }).catch((err: unknown) => {
-                    if (!isLatestRequest()) return;
-                    const numericErrorCode = err instanceof Error
-                        ? Number(err.message)
-                        : (typeof err === 'number' ? err : -1);
-                    if (numericErrorCode === 101 || numericErrorCode === 150) {
-                        showEmbeddingError();
-                    } else {
-                        clearPlayerTimeout();
-                        setIsPlayerReady(true);
-                    }
-                });
+                if (isLatestRequest() && !loadFailed) void loadPlayerVideo(adapter);
             }, (errorCode: number) => {
-                if (errorCode === 101 || errorCode === 150) {
-                    showEmbeddingError();
-                }
+                if (playerAdapterRef.current === adapter) playerErrorHandlerRef.current?.(errorCode);
             });
 
             playerAdapterRef.current = adapter;

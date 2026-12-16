@@ -494,17 +494,18 @@ describe('autoplayOnVideoSelect setting', () => {
         }
     });
 
-    it('places the four autoplay/remember toggles first in the Behavior group', () => {
+    it('places the five autoplay/remember toggles first in the Behavior group', () => {
         stubFragment();
         try {
             const plugin = { settings: mergePluginSettings({}) };
             const tab = new YoutnoteSettingTab({} as never, plugin as never);
             const firstGroup = tab.getSettingDefinitions()[0];
             const keys = firstGroup.items.map(item => ('control' in item ? item.control.key : null));
-            expect(keys.slice(0, 4)).toEqual([
+            expect(keys.slice(0, 5)).toEqual([
                 'autoplayOnNoteSelect',
                 'autoplayOnVideoSelect',
                 'autoplayOnCaptionSelect',
+                'autoplayNextVideo',
                 'rememberPlaybackPosition',
             ]);
         } finally {
@@ -560,6 +561,37 @@ describe('autoplayOnVideoSelect setting', () => {
         } finally {
             vi.unstubAllGlobals();
         }
+    });
+});
+
+describe('autoplayNextVideo setting', () => {
+    it('defaults to false when missing or malformed, independent of other autoplay flags', () => {
+        expect(DEFAULT_SETTINGS.autoplayNextVideo).toBe(false);
+        expect(mergePluginSettings(undefined).autoplayNextVideo).toBe(false);
+        expect(mergePluginSettings({}).autoplayNextVideo).toBe(false);
+        expect(mergePluginSettings({ autoplayOnVideoSelect: true }).autoplayNextVideo).toBe(false);
+        expect(mergePluginSettings({ autoplayNextVideo: false }).autoplayNextVideo).toBe(false);
+        expect(mergePluginSettings({ autoplayNextVideo: true }).autoplayNextVideo).toBe(true);
+        for (const invalid of ['yes', 1, {}, [], null]) {
+            expect(mergePluginSettings({ autoplayNextVideo: invalid }).autoplayNextVideo).toBe(false);
+        }
+    });
+
+    it('setControlValue toggles the stored value and persists once', async () => {
+        const saveDataState = vi.fn(() => Promise.resolve());
+        const refreshAllViews = vi.fn();
+        const plugin = {
+            settings: mergePluginSettings({ autoplayNextVideo: false }),
+            saveDataState,
+            refreshAllViews,
+        };
+        const tab = new YoutnoteSettingTab({} as never, plugin as never);
+        expect(tab.getControlValue('autoplayNextVideo')).toBe(false);
+        await tab.setControlValue('autoplayNextVideo', true);
+        expect(plugin.settings.autoplayNextVideo).toBe(true);
+        expect(tab.getControlValue('autoplayNextVideo')).toBe(true);
+        expect(saveDataState).toHaveBeenCalledTimes(1);
+        expect(refreshAllViews).toHaveBeenCalledTimes(1);
     });
 });
 

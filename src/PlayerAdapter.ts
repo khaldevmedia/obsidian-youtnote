@@ -43,6 +43,8 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
 
     private boundMessageHandler: (event: MessageEvent) => void;
     private timeUpdateListeners = new Set<TimeUpdateListener>();
+    private videoEndedListeners = new Set<() => void>();
+    private playedSinceLoad = false;
     private operationGeneration = 0;
     private pendingLoadCancel: (() => void) | null = null;
     private pendingLoadErrorHandler: ((errorCode: number) => void) | null = null;
@@ -114,9 +116,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
                 break;
 
             case 'onStateChange': {
-                const state = data.info as number;
-                this.cachedPlayerState = state;
-                this.handleStateChange(state);
+                if (typeof data.info === 'number') this.updatePlayerState(data.info);
                 break;
             }
 
@@ -129,7 +129,11 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
                         this.notifyTimeUpdate();
                     }
                     if (typeof info.duration === 'number' && info.duration > 0) this.cachedDuration = info.duration;
-                    if (typeof info.playerState === 'number') this.cachedPlayerState = info.playerState;
+                    if (typeof info.playerState === 'number') {
+                        // An initial snapshot is not a playback event.
+                        if (data.event === 'initialDelivery') this.cachedPlayerState = info.playerState;
+                        else this.updatePlayerState(info.playerState);
+                    }
                     if (typeof info.muted === 'boolean') this.cachedMuted = info.muted;
                 }
                 break;
@@ -138,6 +142,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
             case 'onError': {
                 const errorCode = typeof data.info === 'number' ? data.info : -1;
                 console.error('[PlayerAdapter] Player error for video:', this.videoId, 'Error code:', errorCode);
+                this.playedSinceLoad = false;
 
                 if (this.pendingLoadErrorHandler) {
                     const handler = this.pendingLoadErrorHandler;
@@ -177,6 +182,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
     }
 
     async loadVideo(videoId: string): Promise<void> {
+        this.playedSinceLoad = false;
         const generation = ++this.operationGeneration;
         this.pendingLoadCancel?.();
         this.pendingLoadCancel = null;
@@ -260,6 +266,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
                     return;
                 }
                 const state = this.cachedPlayerState;
+                // ENDED may belong to the outgoing video, so only PLAYING or PAUSED confirms readiness.
                 if (state === YT_STATE.PLAYING) {
                     // Video started — not blocked. Pause immediately and finish.
                     this.sendCommand('pauseVideo');
@@ -267,7 +274,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
                     window.clearTimeout(loadTimeout);
                     console.debug('[PlayerAdapter] Video loaded and ready:', videoId);
                     finish();
-                } else if (state === YT_STATE.PAUSED || state === YT_STATE.ENDED) {
+                } else if (state === YT_STATE.PAUSED) {
                     window.clearInterval(checkReady);
                     window.clearTimeout(loadTimeout);
                     console.debug('[PlayerAdapter] Video loaded and ready:', videoId);
@@ -296,6 +303,7 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
         this.clearPendingAutoPause(true);
         this.pendingLoadErrorHandler = null;
         this.timeUpdateListeners.clear();
+        this.videoEndedListeners.clear();
         this.ownerWindow.removeEventListener('message', this.boundMessageHandler);
         this.ready = false;
         console.debug('[PlayerAdapter] Destroyed player for video:', this.videoId);
@@ -359,6 +367,14 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
         this.timeUpdateListeners.add(listener);
         return () => {
             this.timeUpdateListeners.delete(listener);
+        };
+    }
+
+    subscribeToVideoEnded(listener: () => void): () => void {
+        this.videoEndedListeners.add(listener);
+        return () => {
+            this.videoEndedListeners.delete(listener);
+            if (this.videoEndedListeners.size === 0) this.playedSinceLoad = false;
         };
     }
 
@@ -472,6 +488,19 @@ export class YouTubeIframeAdapter implements PlayerAdapter {
                 isValid,
             };
         });
+    }
+
+    private updatePlayerState(state: number): void {
+        this.cachedPlayerState = state;
+        const wasAutoPausing = this.pendingAutoPause !== null;
+        this.handleStateChange(state);
+        if (!this.ready || this.pendingLoadErrorHandler || wasAutoPausing || this.videoEndedListeners.size === 0) return;
+        if (state === YT_STATE.PLAYING) {
+            this.playedSinceLoad = true;
+        } else if (state === YT_STATE.ENDED && this.playedSinceLoad) {
+            this.playedSinceLoad = false;
+            for (const listener of this.videoEndedListeners) listener();
+        }
     }
 
     private handleStateChange(state: number): void {

@@ -101,6 +101,7 @@ export interface PluginSettings {
 	autoplayOnNoteSelect: boolean;
 	autoplayOnVideoSelect: boolean;
 	autoplayOnCaptionSelect: boolean;
+	autoplayNextVideo: boolean;
 	singleExpandMode: boolean;
 	persistExpandedState: boolean;
 	newLineTrigger: 'shift+enter' | 'enter';
@@ -244,7 +245,7 @@ export interface AIGenerationDialogOptions {
     mode: AINoteSaveMode;
 }
 
-export type VideoSelectionSource = 'manual' | 'automatic';
+export type VideoSelectionSource = 'manual' | 'automatic' | 'video-ended';
 
 export interface VideoSelectionRequest {
     id: VideoId | null;
@@ -279,6 +280,7 @@ export interface YoutubePluginViewProps {
 export interface PlayerAdapter {
     seek(timestampSec: number, isValid?: () => boolean): Promise<void>;
     subscribeToTimeUpdates(listener: (currentTimeSec: number) => void): () => void;
+    subscribeToVideoEnded(listener: () => void): () => void;
     getCurrentTime(): Promise<number>;
     getDuration(): Promise<number>;
     play(): Promise<void>;

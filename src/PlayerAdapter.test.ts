@@ -367,3 +367,69 @@ describe('YouTubeIframeAdapter seekAndPause auto-pause', () => {
         expect(h.commands().map(c => c.func)).not.toContain('pauseVideo');
     });
 });
+
+describe('YouTubeIframeAdapter video-ended subscription', () => {
+    it('emits once per playback cycle and ignores initial snapshots', async () => {
+        const h = await readyAdapter();
+        const listener = vi.fn();
+        const unsubscribe = h.adapter.subscribeToVideoEnded(listener);
+
+        // An initial snapshot is not a playback event.
+        h.deliver({ event: 'initialDelivery', info: { playerState: STATE.PLAYING } });
+        h.deliverState(STATE.ENDED);
+        expect(listener).not.toHaveBeenCalled();
+
+        // A genuine play-then-end cycle emits exactly once regardless of the
+        // delivery channel, and duplicate ENDED states do not re-emit.
+        h.deliverState(STATE.PLAYING);
+        h.deliverInfo({ playerState: STATE.PLAYING });
+        h.deliverState(STATE.PLAYING);
+        h.deliverInfo({ playerState: STATE.ENDED });
+        h.deliverState(STATE.ENDED);
+        expect(listener).toHaveBeenCalledTimes(1);
+
+        // A new playback cycle can emit again.
+        h.deliverInfo({ playerState: STATE.PLAYING });
+        h.deliverState(STATE.ENDED);
+        expect(listener).toHaveBeenCalledTimes(2);
+
+        unsubscribe();
+        h.deliverState(STATE.PLAYING);
+        h.deliverState(STATE.ENDED);
+        expect(listener).toHaveBeenCalledTimes(2);
+    });
+
+    it('a late ENDED from the outgoing video neither settles a pending load nor emits', async () => {
+        const h = await readyAdapter();
+        const listener = vi.fn();
+        h.adapter.subscribeToVideoEnded(listener);
+        h.deliverState(STATE.PLAYING);
+
+        const pending = h.adapter.loadVideo('videoB000000');
+        await h.timers.pump(0);
+        let settled = false;
+        void pending.then(() => { settled = true; }, () => { settled = true; });
+
+        h.deliverState(STATE.ENDED);
+        await h.timers.pump(150);
+        expect(settled).toBe(false);
+        expect(listener).not.toHaveBeenCalled();
+
+        // The muted loading PLAYING finishes the load but does not arm end.
+        h.deliverState(STATE.PLAYING);
+        await h.timers.pump(150);
+        await expect(pending).resolves.toBeUndefined();
+        h.deliverState(STATE.ENDED);
+        expect(listener).not.toHaveBeenCalled();
+
+        // A real play-then-end cycle emits once.
+        h.deliverState(STATE.PLAYING);
+        h.deliverState(STATE.ENDED);
+        expect(listener).toHaveBeenCalledTimes(1);
+
+        h.adapter.destroy();
+        h.deliverState(STATE.PLAYING);
+        h.deliverState(STATE.ENDED);
+        expect(listener).toHaveBeenCalledTimes(1);
+    });
+});
