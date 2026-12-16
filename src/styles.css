@@ -1493,7 +1493,6 @@ button.youtnote-plugin__add-btn {
     min-width: 0;
     max-width: calc(100vw - var(--size-4-6));
     max-height: calc(100vh - var(--size-4-6));
-    max-height: calc(100dvh - var(--size-4-6));
     overflow: hidden;
 }
 
@@ -1545,7 +1544,6 @@ button.youtnote-plugin__add-btn {
     box-sizing: border-box;
     min-height: calc(var(--size-4-12) * 4);
     max-height: 40vh;
-    max-height: 40dvh;
     resize: vertical;
     margin-bottom: var(--size-4-3);
 }
@@ -1566,7 +1564,6 @@ button.youtnote-plugin__add-btn {
     margin: 0;
     padding: 0;
     max-height: 20vh;
-    max-height: 20dvh;
     overflow-y: auto;
     overflow-x: hidden;
 }
@@ -1617,10 +1614,27 @@ button.youtnote-plugin__add-btn {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--size-4-4);
     height: 50vh;
-    height: 50dvh;
     min-height: calc(4 * var(--size-4-12));
     flex: 0 1 auto;
     margin-bottom: var(--size-4-4);
+}
+
+@supports (height: 100dvh) {
+    .modal.youtnote-plugin__playlist-dialog {
+        max-height: calc(100dvh - var(--size-4-6));
+    }
+
+    .youtnote-plugin__playlist-input {
+        max-height: 40dvh;
+    }
+
+    .youtnote-plugin__playlist-invalid-list {
+        max-height: 20dvh;
+    }
+
+    .youtnote-plugin__playlist-columns {
+        height: 50dvh;
+    }
 }
 
 .youtnote-plugin__playlist-pane {
